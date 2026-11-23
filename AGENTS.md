@@ -93,13 +93,28 @@ element come from the installed `druids` package.
   `LOGIN`/`LOGIN_USER`/`LOGIN_PW` env, `templates_dir`); `lamahub/app.py` calls
   `druids.install(lamahub)` and mounts the app's own `/static`.
 - `lamahub/routes.py` — pages render via `druids.templates`; `lamahub/api.py` is the
-  JSON/streaming API under `/api` (models, chat, logs, endpoints).
+  JSON/streaming API under `/api` (models, chat, logs, engines, settings). Every model
+  route goes through `hub` (`services/models.py`), which dispatches each model to the
+  engine its record names — answers keep ollama's JSON shapes plus an `engine` field, so
+  the frontend parses one format.
+- `lamahub/gateway.py` — the `/v1` OpenAI/Anthropic-compatible relay, routed by the body's
+  `model` to that model's engine (llama.cpp process started on demand, or the local ollama
+  with the model name swapped for its ollama name). `app.py` mounts it at `/v1`, which
+  `Druids(public_paths=("/v1",))` in `shell.py` keeps out of the login; it checks the
+  settings' API key itself.
+- `lamahub/services/settings.py` — runtime settings edited in the UI (default llama-server
+  args, idle timeout, max models, /v1 key, load on request) in `instance/settings.json`; no
+  env variables for anything an admin tunes while the app runs. `services/failures.py` keeps
+  models that failed to start (both engines) for the rail's red "Failed" badge until they
+  start or get dismissed; `services/system/resources.py` reads cpu / ram (/proc), vram
+  (NVML over ctypes) and the models disk for `/api/system` (navbar percentages + rail tile).
 - `lamahub/events.py` — Socket.IO handlers; handshakes are auth-checked against
   `druids.auth` because Socket.IO is mounted outside the FastAPI middleware stack.
 - `lamahub/templates/main.jinja2` — the single page; extends `druids/base.jinja2` and
   fills the `styles`, `actions`, `content`, `scripts` blocks with `<druid-*>` tags
   (the `<druid-tabs>` strip lives above the panels in `content`, not in the navbar;
-  tabs: Models / Deploy / Prompt / Log; the Log tab is a plain `<druid-log-view>`).
+  tabs: Models / Deploy / Prompt / Engine / Log; the Engine tab holds engine installs,
+  the runtime settings and the /v1 API key; the Log tab is a plain `<druid-log-view>`).
   The navbar (from `druids/base.jinja2`) renders all three theme controls itself —
   `<druid-theme-toggle>` (auto/light/dark, since 1.0.15), `<druid-flavor-picker>` and
   `<druid-accent-picker>` — so the app adds no picker markup; app CSS must use the
@@ -107,7 +122,7 @@ element come from the installed `druids` package.
   the flavor tint reach it. The only non-token styling is the vendored highlight.js
   theme: `main.jinja2` links `github-dark` + `github` and `syncCodeTheme()` in `app.js`
   enables the one matching `<html data-theme>`.
-  All three data tables are `<druid-table sortable>` around a
+  All data tables are `<druid-table sortable>` around a
   `<table class="df-table wide">` — sorting keys off a `<th data-key>` and a cell's
   `data-value`, `<th data-sort="none">` opts a column out, `wide` gives the table the
   width floor its scroll container needs to scroll x on a phone, and the component
@@ -123,22 +138,40 @@ element come from the installed `druids` package.
   framework's flow tier (<=900px, `body:not(.df-shell-fixed)`); the app adds only its
   own grid collapse, chat height and toolbar wrapping on top of it.
 - `lamahub/static/js/` — app logic (`app.js`, `models.js`, `chat.js`, `deploy.js`,
-  `endpoints.js`, `utils.js`, `requests.js`, `icons.js`) plus vendored `socket.io`,
+  `engine.js`, `utils.js`, `requests.js`, `icons.js`) plus vendored `socket.io`,
   `markdown-it`, `highlight.js`. Notifications go through `druids.toast()`; confirm/prompt
   use `druids.confirm()` / `druids.prompt()`, and multi-field asks (the pin dialog:
-  context length + model type) use `druids.form()`, leaning on the fields' own
+  context length + model type; the start-args dialog: `static` fields for the default args and
+  the file-derived flags, a `pairs` field of the model's own flag/value rows, an
+  autosizing textarea for a pasted command line) use `druids.form()`, leaning on the fields' own
   `required`/`min`/`step` (enforced at submit) rather than a hand-written
   `validate` (no native `alert`/`confirm`/`prompt`, no hand-rolled `modal()`);
   icons are Lucide SVGs registered via `druids.registerIcons()` in `icons.js` and
   referenced as `<druid-icon name>` / `<druid-icon-button icon>`; generated markup
   uses `<druid-*>` elements and `lh-*` classes.
-- `lamahub/services/` — Ollama client (`ollama.py`, all HTTP through `_request` /
-  `_stream_lines`), endpoint registry, fixed-model store, HF browse (`hf_hub.py`) and
-  deploy pipeline + `DeployQueue` (`hf_deploy.py`), staging cache, logging; the stores share
-  `jsonfile.py` for atomic JSON writes.
+- `lamahub/services/` — the models folder is the single source; two engines run from it.
+  `engines.py` (prebuilt llama.cpp and ollama releases from GitHub, install/activate per
+  kind), `llamacpp.py` (model scan of `MODELS_PATH`; one `llama-server` child per loaded
+  model on a free localhost port; `companion_args` derives `--mmproj` / drafter /
+  built-in-MTP flags from the files' gguf architecture unless the args set them; pins,
+  idle/LRU stop), `ollama_engine.py` (one
+  `ollama serve` child; a model goes into ollama as a *symlink* in its blob store, a
+  registry pull moves the weights into `MODELS_PATH` and leaves a link — never a copy),
+  `ollama.py` (HTTP client for that local ollama, all through `_request` /
+  `_stream_lines`), `models.py` (`hub`: list, running, load/unload, chat, pins, engine
+  switch, delete — dispatched per model), `model_store.py` (per-model record in
+  `instance/models.json`: engine, llama.cpp args, ollama name), `settings.py`,
+  fixed-model store (`fixed_store.py`: the env+UI pin merge), HF browse (`hf_hub.py`) and
+  deploy + `DeployQueue` (`hf_deploy.py`, straight into `MODELS_PATH`), `gguf.py` (header
+  reader, no dependency, plus `group_files`: the stem+quant grouping that splits models
+  from companions — mmproj, mtp, dflash — shared by the HF variant list and the scan);
+  the stores share `jsonfile.py` for atomic JSON writes.
+- Engine per model on the client: the Models table's Engine column (`setModelEngine` in
+  `models.js`); the chat's num_ctx field shows only for ollama models (llama.cpp context is
+  a start setting).
 - Client data flow: `fetchModels()` in `models.js` is the one `/models` fetch — it fills
   `lastModels`, which the models table, rail stats, chat selector and the Deploy tab's
-  "deployed" check all read. The assistant bubble carries `<druid-chat-message streaming>`
-  (framework dots) until its turn ends. Streaming calls (chat, pull, update) go through
+  companion picker all read. The assistant bubble carries `<druid-chat-message streaming>`
+  (framework dots) until its turn ends. Streaming calls (chat, pull) go through
   `streamSSE()` in `requests.js`; `placeholderRow` / `renderProgress` / `escapeAttr`
   live in `utils.js`.

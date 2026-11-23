@@ -7,10 +7,10 @@ import uvicorn
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="lamahub", description="Web UI to manage Ollama LLM server models")
+    parser = argparse.ArgumentParser(prog="lamahub", description="Run local GGUF models on llama.cpp and ollama")
     parser.add_argument("--host", default="0.0.0.0", help="Interface to bind the UI server to (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=5000, help="Port for the UI server (default: 5000)")
-    parser.add_argument("--ollama-url", help="Ollama server URL(s), same format as the OLLAMA_URL env variable")
+    parser.add_argument("--models-dir", help="GGUF folder the local engine serves (MODELS_DIR)")
     parser.add_argument("--base-path", help="Public base path when hosting under a subdirectory")
     parser.add_argument("--login-user", help="Enable login with this username (requires --login-pw)")
     parser.add_argument("--login-pw", help="Password for the login user (requires --login-user)")
@@ -23,8 +23,8 @@ def main() -> None:
 
     # The app reads its configuration from the environment on import, so CLI
     # options must be exported before uvicorn loads "lamahub.app:app".
-    if args.ollama_url:
-        os.environ["OLLAMA_URL"] = args.ollama_url
+    if args.models_dir:
+        os.environ["MODELS_DIR"] = args.models_dir
     if args.base_path is not None:
         os.environ["BASE_PATH"] = args.base_path
     if args.login_user and args.login_pw:

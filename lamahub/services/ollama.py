@@ -1,22 +1,13 @@
-"""Ollama API service for model management."""
+"""HTTP client for the local ollama engine (ollama_engine starts it, models.hub drives it)."""
 
-import asyncio
 import json
 from typing import Any
 
 import httpx
 
-from lamahub.env import env
 from lamahub.extensions import logger
 from lamahub.services import fixed_store
-
-
-def normalize_model_name(model_name: str) -> str:
-    """Append the implicit :latest tag ollama uses when none is given."""
-    model_name = model_name.strip()
-    if model_name and ":" not in model_name:
-        return f"{model_name}:latest"
-    return model_name
+from lamahub.services.fixed_store import normalize_model_name
 
 
 # How a model is warm-loaded. Ollama routes loading by capability: an embedding
@@ -57,8 +48,6 @@ class OllamaService:
         serve requests against any configured endpoint.
         """
         self.timeout = 300.0
-        self.fixed_models = env.fixed_models
-        self.fixed_model_ctx = env.fixed_model_ctx
 
     async def _request(
         self, method: str, base_url: str, path: str, payload: dict | None = None, check: bool = True
@@ -100,37 +89,6 @@ class OllamaService:
             logger.error(f"Error listing models: {e}")
             return {"models": [], "error": str(e)}
 
-    async def ensure_fixed_models(self, base_url: str) -> None:
-        """Pull configured fixed models when they are not installed.
-
-        Args:
-            base_url: Base URL of the endpoint to manage fixed models on.
-        """
-        if not self.fixed_models:
-            return
-
-        installed_response = await self.list_models(base_url)
-        if installed_response.get("error"):
-            logger.error(f"Skipping fixed model checks: {installed_response['error']}")
-            return
-
-        installed_models = {
-            normalize_model_name(model.get("name", ""))
-            for model in installed_response.get("models", [])
-            if model.get("name")
-        }
-
-        for model_name in self.fixed_models:
-            normalized_model_name = normalize_model_name(model_name)
-            if normalized_model_name in installed_models:
-                logger.debug(f"Fixed model already installed: {model_name}")
-                continue
-
-            logger.info(f"Pulling missing fixed model: {model_name}")
-            async for line in self.pull_model_stream(base_url, model_name):
-                logger.debug(f"Fixed model pull progress for {model_name}: {line}")
-            installed_models.add(normalized_model_name)
-
     async def get_model_max_ctx(self, base_url: str, model_name: str) -> int | None:
         """Return a model's native maximum context length, or None if unknown.
 
@@ -144,7 +102,7 @@ class OllamaService:
             if key.endswith(".context_length"):
                 try:
                     return int(value)
-                except (TypeError, ValueError):
+                except TypeError, ValueError:
                     return None
         return None
 
@@ -309,118 +267,6 @@ class OllamaService:
         if target and await self.bake_ctx(base_url, model_name, target):
             logger.info(f"Restored {model_name} context baseline to num_ctx={target}")
         fixed_store.remove_baseline(model_name)
-
-    async def maintain_fixed_models(self, base_url: str, interval: float = 30.0) -> None:
-        """Pull fixed models and keep the @ctx pins baked and resident.
-
-        Pulls anything missing once, then reconciles on each interval so UI pin
-        edits and any external drift (a re-pull that wiped the baked param)
-        self-heal without a restart.
-
-        Args:
-            base_url: Base URL of the endpoint to manage fixed models on.
-            interval: Seconds between reconcile passes.
-        """
-        await self.ensure_fixed_models(base_url)
-
-        while True:
-            try:
-                await self.reconcile_fixed_ctx(base_url)
-            except Exception as e:
-                logger.error(f"Error reconciling fixed models: {e}")
-            await asyncio.sleep(interval)
-
-    async def reconcile_fixed_ctx(self, base_url: str) -> None:
-        """Make baked contexts and residency match the current set of @ctx pins.
-
-        Reverts models we baked that are no longer pinned (GC), bakes the pinned
-        ones to their (clamped) context, and keeps each pinned model resident so
-        a chat that displaced it gets warm-loaded back — now at the baked default.
-
-        RESIDENCY KEEPER: the load_model call below is what actually keeps a
-        pinned model in memory. It is NOT the pin/bake step and NOT the browser —
-        it is this server-side loop (started as maintain_fixed_models in app.py,
-        every ~30s). load_model uses keep_alive:-1, so once loaded the model
-        never idle-evicts; if something unloads it (manual unload, or a request
-        with a different num_ctx spinning a separate runner), the next pass
-        reloads it at the baked ctx. That is why a pinned model "comes back" a
-        few seconds after you unload it.
-
-        CAVEAT — residency is checked by NAME, not by context. If a chat loads
-        the model at a *different* num_ctx, /api/ps still lists the name, so this
-        loop considers it resident and won't correct the ctx. Preventing that is
-        the chat client's job: it omits num_ctx for pinned models (see
-        getPromptOptions in static/js/chat.js) so it never displaces this runner.
-        """
-        ctx_map = self.effective_fixed_ctx()
-        kind_map = self.effective_fixed_kinds()
-        pinned = {normalize_model_name(name) for name in ctx_map}
-
-        # GC: anything we previously baked but is no longer pinned reverts.
-        for name in fixed_store.baseline_names():
-            if normalize_model_name(name) not in pinned:
-                await self.restore_ctx(base_url, name)
-
-        if not ctx_map:
-            return
-
-        running = await self.get_running_models(base_url)
-        loaded = {self._ps_name(model) for model in running.get("models", [])}
-        for model_name, num_ctx in ctx_map.items():
-            kind = kind_map.get(model_name)
-            await self.ensure_baked_ctx(base_url, model_name, num_ctx, kind)
-            if normalize_model_name(model_name) not in loaded:
-                # Keeper reload: model was evicted (idle, manual, or displaced by
-                # a differing-ctx request) — warm it back at the baked default.
-                # Logged at INFO because it is a real state change and low
-                # frequency; it also makes the otherwise-silent keeper provable.
-                logger.info(f"Keeping fixed model resident: reloading {model_name} (baked num_ctx={num_ctx})")
-                await self.load_model(base_url, model_name, kind)
-
-    def _env_fixed_names(self) -> set[str]:
-        return {normalize_model_name(name) for name in self.fixed_models}
-
-    def is_env_fixed_model(self, model_name: str) -> bool:
-        """True if the model is pinned via FIXED_MODELS (protected, UI-read-only)."""
-        return normalize_model_name(model_name) in self._env_fixed_names()
-
-    def effective_fixed_models(self) -> list[dict[str, Any]]:
-        """Merge the env baseline and the UI pins into one list.
-
-        Each entry is {name, num_ctx, source}. env entries win on a name
-        collision so an env pin can never be shadowed or removed from the UI.
-        """
-        env_names = self._env_fixed_names()
-        merged = [
-            {"name": name, "num_ctx": self.fixed_model_ctx.get(name), "kind": None, "source": "env"}
-            for name in self.fixed_models
-        ]
-        for name, meta in fixed_store.load_pins().items():
-            if normalize_model_name(name) in env_names:
-                continue
-            meta = meta or {}
-            merged.append(
-                {
-                    "name": name,
-                    "num_ctx": meta.get("num_ctx"),
-                    "kind": meta.get("kind"),
-                    "source": "user",
-                }
-            )
-        return merged
-
-    def effective_fixed_ctx(self) -> dict[str, int]:
-        """name -> num_ctx for every pin (env or UI) that set a context length."""
-        return {entry["name"]: entry["num_ctx"] for entry in self.effective_fixed_models() if entry["num_ctx"]}
-
-    def effective_fixed_kinds(self) -> dict[str, str | None]:
-        """name -> stored load kind for every pin; None means detect it."""
-        return {entry["name"]: entry.get("kind") for entry in self.effective_fixed_models()}
-
-    def is_fixed_model(self, model_name: str) -> bool:
-        """True if the model is pinned via env or the UI (protected from deletion)."""
-        normalized_name = normalize_model_name(model_name)
-        return any(normalize_model_name(entry["name"]) == normalized_name for entry in self.effective_fixed_models())
 
     async def get_running_models(self, base_url: str) -> dict[str, Any]:
         """Get currently running models.

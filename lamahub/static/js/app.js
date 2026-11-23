@@ -6,6 +6,88 @@
  */
 
 /**
+ * Reload every model-scoped section of the dashboard (one /models fetch feeds
+ * the table, rail stats and chat selector).
+ */
+function refreshAllData() {
+    loadRunningModels();
+    loadFixedModels().then(loadModelsList);
+}
+
+/**
+ * Usage share as a whole percent, and its threshold class (warn 80+, danger 95+).
+ * @param {number} used
+ * @param {number} total
+ * @returns {{pct: number, cls: string}}
+ */
+function usage(used, total) {
+    const pct = total ? Math.round((used / total) * 100) : 0;
+    return { pct, cls: pct >= 95 ? "danger" : pct >= 80 ? "warn" : "" };
+}
+
+/**
+ * Poll host resources: short percentages in the navbar, bars and totals in the
+ * rail tile (one /system fetch feeds both).
+ */
+async function loadSystem() {
+    const data = await fetchAPI("/system");
+    const header = document.getElementById("system-status");
+    const card = document.getElementById("system-card");
+    const tile = document.getElementById("system-info");
+    if (!header || !tile || data.error) return;
+
+    const rows = [];
+    if (data.cpu && data.cpu.percent !== null) {
+        rows.push({ label: "CPU", ...usage(data.cpu.percent, 100), text: `${data.cpu.percent}% of ${data.cpu.cores} cores` });
+    }
+    if (data.ram) rows.push({ label: "RAM", ...usage(data.ram.used, data.ram.total), used: data.ram.used, total: data.ram.total });
+    (data.gpus || []).forEach((gpu, i) => {
+        const label = data.gpus.length > 1 ? `VRAM ${i}` : "VRAM";
+        rows.push({ label, title: gpu.name, ...usage(gpu.used, gpu.total), used: gpu.used, total: gpu.total });
+    });
+    if (data.disk) rows.push({ label: "Disk", title: "models folder", ...usage(data.disk.used, data.disk.total), used: data.disk.used, total: data.disk.total });
+    for (const row of rows) row.text = row.text || `${formatBytes(row.used)} / ${formatBytes(row.total)}`;
+
+    header.innerHTML = rows
+        .map((r) => `<span class="df-badge ${r.cls}" title="${escapeAttr([r.title, r.text].filter(Boolean).join(" — "))}">${r.label} ${r.pct}%</span>`)
+        .join("");
+    card.hidden = !rows.length;
+    tile.innerHTML = rows
+        .map(
+            (r) => `
+        <div>
+            <div class="df-row lh-system-row"><span title="${escapeAttr(r.title || "")}">${r.label}</span><span class="df-muted">${escapeHtml(r.text)}</span></div>
+            <druid-progress class="${r.cls ? `df-${r.cls}` : ""}" value="${r.pct}" max="100"></druid-progress>
+        </div>`,
+        )
+        .join("");
+}
+
+/**
+ * The OpenAI-compatible base URL clients use.
+ * @returns {string}
+ */
+function gatewayUrl() {
+    return `${location.origin}${APP_BASE_PATH}/v1`;
+}
+
+/**
+ * Show the gateway URL in the navbar as a copy button (model-name copy styling).
+ */
+function showGatewayUrl() {
+    const el = document.getElementById("endpoint-url");
+    if (!el) return;
+    const url = gatewayUrl();
+    el.innerHTML = `
+        <span class="lh-endpoint-dot" aria-hidden="true"></span>
+        <button type="button" class="model-name-button" data-model-name="${escapeAttr(url)}"
+                title="Copy the API base URL" aria-label="Copy the API base URL ${escapeAttr(url)}">
+            <span class="model-name-label">${escapeHtml(url)}</span>
+        </button>
+    `;
+}
+
+/**
  * Initialize page functionality on DOM load.
  */
 document.addEventListener("DOMContentLoaded", function () {
@@ -16,14 +98,16 @@ document.addEventListener("DOMContentLoaded", function () {
         initializeMarkdown();
     }
 
-    // Load all dashboard data. Resolve the active endpoint first so every
-    // subsequent request carries the correct X-Ollama-Url header.
     console.log("Loading dashboard data");
     initializeModelNameCopyHandlers();
-    loadEndpoints().then(refreshAllData);
+    showGatewayUrl();
+    refreshAllData();
+    initEngineTab();
 
     // Set up refresh intervals
+    loadSystem();
     setInterval(() => loadRunningModels(), 5000);
+    setInterval(loadSystem, 5000);
     setInterval(fetchModels, 30000); // rail stats; 30s keeps log noise down
 
     // Set up model pull functionality

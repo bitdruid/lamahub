@@ -1,12 +1,12 @@
 """HuggingFace Hub browse: GGUF repo search and per-repo quant families.
 
 Uses HF's official public API (no scraping). A repo's .gguf files are grouped
-into quant families — one single file or all shards of a -NNNNN-of-NNNNN split
-— which is the unit hf_deploy stages and deploys. See HF_DEPLOY_DESIGN.md.
+into variants — one quant of the model (single file or all shards of a split),
+or a companion file (mmproj, mtp, dflash, ...) — which is the unit hf_deploy
+deploys.
 """
 
 import os
-import re
 import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -15,12 +15,9 @@ import httpx
 
 from lamahub.env import env
 from lamahub.extensions import logger
+from lamahub.services import gguf
 
 HF_BASE = "https://huggingface.co"
-
-# family bases like ".../model-Q4_K_M" carry the quant as their suffix
-_SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.I)
-_QUANT_RE = re.compile(r"((?:UD-)?(?:I?Q|BF16|F16|F32|TQ|MXFP)[A-Z0-9_]*)$", re.I)
 
 # small TTL caches so repeated searches/expands don't re-hit HF
 _search_cache: dict[tuple[str, str], tuple[float, dict]] = {}
@@ -36,31 +33,42 @@ def hf_headers() -> dict[str, str]:
     return headers
 
 
-def _group_families(siblings: list[dict]) -> dict[str, list[dict]]:
-    """Group .gguf files into quant families {family_base: [file, ...]}.
+def _variants(siblings: list[dict], repo: str) -> list[dict]:
+    """A repo's deployable units: main quants first (by size), then companions.
 
-    A family is either one single .gguf or all shards of a -NNNNN-of-NNNNN
-    split. mmproj companion files (vision projectors) are skipped — they are
-    not standalone quants (v1 deploys the text weights only).
+    Each: {family, base, label, tag, shards: [{name, size}], total_size}. family is
+    the stable key (Q4_K_M, mtp-Q8_0, mmproj-F16); base is the pre-1.4 family key
+    (path without the shard suffix), still accepted for staged redeploys. tag ''
+    is a model; anything else (mmproj, mtp, dflash) is a companion file.
     """
-    families: dict[str, list[dict]] = {}
-    for sibling in siblings:
-        path = sibling.get("rfilename", "")
-        if not path.lower().endswith(".gguf"):
-            continue
-        if os.path.basename(path).lower().startswith("mmproj"):
-            continue
-        match = _SHARD_RE.search(path)
-        base = path[: match.start()] if match else path[:-5]
-        families.setdefault(base, []).append(sibling)
-    return families
-
-
-def _quant_label(family_base: str) -> str:
-    """Human quant label for a family base, e.g. Q4_K_M or UD-IQ2_M."""
-    name = os.path.basename(family_base)
-    match = _QUANT_RE.search(name)
-    return match.group(1) if match else name
+    sizes = {s["rfilename"]: s.get("size") or 0 for s in siblings if s.get("rfilename", "").lower().endswith(".gguf")}
+    # one file per basename: a repo carrying the same shards at the root and in a
+    # subfolder would otherwise download them twice
+    by_base: dict[str, str] = {}
+    for path in sorted(sizes):
+        base = os.path.basename(path)
+        if base not in by_base or "/" not in path:
+            by_base[base] = path
+    units = gguf.group_files(list(by_base.values()), repo.split("/")[-1])
+    variants = []
+    for unit in units:
+        quant = "" if unit["quant"] == gguf.UNTAGGED else unit["quant"]
+        head = unit["tag"] or unit["variant"]
+        family = "-".join(part for part in (head, quant) if part) or unit["stem"]
+        first = unit["files"][0]
+        split = gguf.SPLIT_RE.match(os.path.basename(first))
+        variants.append(
+            {
+                "family": family,
+                "base": os.path.join(os.path.dirname(first), split["base"]) if split else first[:-5],
+                "label": family.replace("-", " ") if unit["tag"] else family,
+                "tag": unit["tag"],
+                "shards": [{"name": f, "size": sizes[f]} for f in unit["files"]],
+                "total_size": sum(sizes[f] for f in unit["files"]),
+            }
+        )
+    variants.sort(key=lambda v: (bool(v["tag"]), v["total_size"], v["family"]))
+    return variants
 
 
 async def search_models(query: str, cursor: str = "") -> dict[str, Any]:
@@ -103,8 +111,8 @@ async def search_models(query: str, cursor: str = "") -> dict[str, Any]:
 
     items = []
     for model in response.json():
-        families = _group_families(model.get("siblings") or [])
-        if not families:
+        variants = _variants(model.get("siblings") or [], model.get("id") or "")
+        if not variants:
             continue
         items.append(
             {
@@ -115,7 +123,7 @@ async def search_models(query: str, cursor: str = "") -> dict[str, Any]:
                 "updated": model.get("lastModified") or "",
                 "pipeline": model.get("pipeline_tag") or "",
                 "gated": bool(model.get("gated")),
-                "quant_count": len(families),
+                "quant_count": sum(1 for v in variants if not v["tag"]),
             }
         )
 
@@ -126,10 +134,7 @@ async def search_models(query: str, cursor: str = "") -> dict[str, Any]:
 
 
 async def repo_quants(repo: str) -> list[dict]:
-    """Quant families of a repo with real byte sizes (?blobs=true), cached.
-
-    Each entry: {family, label, shards: [{name, size}], total_size}.
-    """
+    """A repo's variants (see _variants) with real byte sizes (?blobs=true), cached."""
     cached = _quants_cache.get(repo)
     if cached and cached[0] > time.time():
         return cached[1]
@@ -142,21 +147,7 @@ async def repo_quants(repo: str) -> list[dict]:
         logger.error(f"HF repo quants failed for {repo}: {e}")
         return []
 
-    quants = []
-    for base, files in _group_families(response.json().get("siblings") or []).items():
-        shards = sorted(
-            ({"name": f["rfilename"], "size": f.get("size") or 0} for f in files),
-            key=lambda s: s["name"],
-        )
-        quants.append(
-            {
-                "family": base,
-                "label": _quant_label(base),
-                "shards": shards,
-                "total_size": sum(s["size"] for s in shards),
-            }
-        )
-    quants.sort(key=lambda q: q["total_size"])
+    quants = _variants(response.json().get("siblings") or [], repo)
     _quants_cache[repo] = (time.time() + _QUANTS_TTL, quants)
-    logger.info(f"HF repo {repo}: {len(quants)} quant families")
+    logger.info(f"HF repo {repo}: {len(quants)} variants")
     return quants

@@ -1,15 +1,14 @@
 /**
  * Lamahub - Deploy Tab
- * @description HuggingFace GGUF browse (search + expandable quant rows) and
- * the staged shard-download cache. Deploys run shards-direct: download ->
- * blob upload -> Ollama assembles the split (see HF_DEPLOY_DESIGN.md).
+ * @description HuggingFace GGUF browse (search + expandable variant rows).
+ * Deploys download straight into the models folder; companions (mmproj, mtp,
+ * ...) join an existing model's folder.
  * Generated markup uses <druid-*> elements and lh-* classes (see app.css).
  */
 
 let hfNextCursor = "";
 let hfLastQuery = "";
 const hfQuantsCache = {};
-let stagedById = {};
 
 /**
  * Format large counts compactly (e.g. 2854700 -> "2.9M").
@@ -23,7 +22,7 @@ function formatCount(count) {
 }
 
 /**
- * Suggest an Ollama model name for a repo + quant label.
+ * Suggest a model name for a repo + quant label.
  * @param {string} repo - HF repo id (author/name).
  * @param {string} label - Quant label (e.g. Q4_K_M).
  * @returns {string} Suggested name (e.g. "qwen3-coder-30b:q4_k_m").
@@ -101,9 +100,7 @@ async function hfSearch(loadMore = false) {
 }
 
 /**
- * Reset sort order on both Deploy-tab tables back to their defaults.
- * HF results: clear indicators + re-run the search (download-desc). Staged:
- * clear indicators + reload (cheap, local — the store's natural order).
+ * Reset the HF results' sort: clear indicators + re-run the search (download-desc).
  */
 function resetHfSort() {
     const results = document.getElementById("hf-results-table");
@@ -112,11 +109,6 @@ function resetHfSort() {
         if (results.querySelector(".lh-hf-row")) {
             hfSearch(false);
         }
-    }
-    const staged = document.getElementById("staged-table");
-    if (staged) {
-        staged.removeAttribute("sort");
-        loadStaged();
     }
 }
 
@@ -175,12 +167,17 @@ async function fillQuantPopover(popEl) {
                 .map((quant) => {
                     const famAttr = escapeAttr(quant.family);
                     const labelAttr = escapeAttr(quant.label);
+                    const tagAttr = escapeAttr(quant.tag || "");
                     const shardText = `${quant.shards.length} shard${quant.shards.length === 1 ? "" : "s"}`;
+                    // companions (mmproj, mtp, ...) attach to a local model, they are no model themselves
+                    const title = quant.tag
+                        ? `Add ${quant.label} to one of your models`
+                        : `Deploy ${quant.label}`;
                     return `
                 <tr class="lh-quant-pop-row"
-                        onclick="selectQuant(event, '${repoAttr}', '${famAttr}', '${labelAttr}')"
-                        title="Deploy ${escapeHtml(quant.label)}">
-                    <td><span class="df-badge lh-quant-label">${escapeHtml(quant.label)}</span></td>
+                        onclick="selectQuant(event, '${repoAttr}', '${famAttr}', '${labelAttr}', '${tagAttr}')"
+                        title="${escapeAttr(title)}">
+                    <td><span class="df-badge lh-quant-label${quant.tag ? " accent" : ""}">${escapeHtml(quant.label)}</span></td>
                     <td class="lh-quant-meta lh-quant-size">${formatBytes(quant.total_size)}</td>
                     <td class="lh-quant-meta">${shardText}</td>
                 </tr>`;
@@ -199,10 +196,52 @@ async function fillQuantPopover(popEl) {
  * model-name confirm dialog (deployQuant).
  * @param {Event} event - The row click (used to find the owning popover).
  */
-function selectQuant(event, repo, family, label) {
+function selectQuant(event, repo, family, label, tag) {
     const pop = event.target.closest("druid-popover");
     if (pop && typeof pop.hide === "function") pop.hide();
-    deployQuant(repo, family, label);
+    if (tag) deployCompanion(repo, family, label);
+    else deployQuant(repo, family, label);
+}
+
+/**
+ * Add a companion file (mmproj, mtp, ...) to an existing local model: it lands
+ * in the model's folder, where its start args can name it.
+ * @param {string} repo - HF repo id.
+ * @param {string} family - Companion variant key (e.g. mmproj-F16).
+ * @param {string} label - Its label.
+ */
+async function deployCompanion(repo, family, label) {
+    // models still downloading count too: the queue runs in order, so a companion
+    // queued behind its model only starts once the model is in place
+    const status = await fetchAPI("/hf/deploy/status");
+    const pending = [status.current, ...(status.queue || [])].filter(Boolean).map((job) => job.model_name);
+    const installed = (lastModels || []).map((m) => m.name);
+    const models = [...new Set([...installed, ...pending])];
+    if (!models.length) {
+        showNotification("Deploy the model itself first (or queue it), then add companion files to it", "warning");
+        return;
+    }
+    const base = suggestModelName(repo, "").replace(/:$/, "");
+    const guess = models.find((name) => name.toLowerCase().startsWith(base)) || models[0];
+    const values = await druids.form("", {
+        title: `Add ${label}`,
+        confirmLabel: "Download",
+        fields: [
+            {
+                name: "model",
+                label: "Local model",
+                type: "select",
+                value: guess,
+                options: models.map((name) => ({
+                    value: name,
+                    label: installed.includes(name) ? name : `${name} (downloading)`,
+                })),
+                hint: "The file lands in this model's folder. A single mmproj is used automatically; anything else (mtp, a second mmproj) goes into the model's start args by file name.",
+            },
+        ],
+    });
+    if (values === null || !values.model) return;
+    startDeploy(repo, family, values.model);
 }
 
 let deployPollTimer = null;
@@ -222,7 +261,7 @@ let lastReportedJob = 0;
  */
 async function deployQuant(repo, family, label) {
     const suggested = suggestModelName(repo, label);
-    const input = await druids.prompt(`Model name on the endpoint (empty = "${suggested}"):`, {
+    const input = await druids.prompt(`Model name (its folder in the models directory; empty = "${suggested}"):`, {
         title: `Deploy ${label}`,
         placeholder: suggested,
         confirmLabel: "Deploy",
@@ -323,12 +362,7 @@ async function pollDeployStatus() {
         }
         lastReportedJob = job.id;
     }
-    if (finished.length) {
-        // refresh models first so loadStaged sees the just-deployed model in the
-        // cache (otherwise the fresh family would flash as "removed")
-        await loadModelsList();
-        loadStaged();
-    }
+    if (finished.length) loadModelsList();
 
     renderDeployQueue(data.queue || []);
     const job = data.current;
@@ -384,137 +418,6 @@ function deployStageLabel(job) {
 }
 
 /**
- * Load the staged families into the Deploy tab table and the rail card.
- */
-async function loadStaged() {
-    const list = document.getElementById("staged-list");
-    const usage = document.getElementById("staged-usage");
-    const card = document.getElementById("staged-card");
-    const summary = document.getElementById("staged-summary");
-    if (!list) return;
-
-    const data = await fetchAPI("/hf/staging");
-    const families = data.families || [];
-    stagedById = Object.fromEntries(families.map((family) => [family.id, family]));
-    const totalBytes = families.reduce((sum, family) => sum + (family.disk_size || 0), 0);
-
-    // Verify "deployed" families against what actually lives on the active
-    // endpoint: if the model was deleted since, flip the badge to "removed" so
-    // the stale state is visible and the redeploy action reads as meaningful.
-    // Scoped to the active endpoint (families remember which endpoints they
-    // reached) so a model deployed only elsewhere isn't wrongly flagged. Reads
-    // the shared lastModels (no extra fetch); when it hasn't loaded yet the
-    // check is simply skipped until the next refresh.
-    const activeEndpoint = getSelectedEndpoint();
-    // Compare names case-INSENSITIVELY: Ollama canonicalizes a known quant tag
-    // on create (we send "qwen3-0.6b:q4_k_m", /api/tags reports it back as
-    // "qwen3-0.6b:Q4_K_M"), so the meta.model_name we stored can differ in case
-    // from the registered name. A case-sensitive Set.has() then wrongly reports
-    // a live model as "removed". Lower-casing both sides fixes that.
-    const modelSet = lastModels ? new Set(lastModels.map((m) => m.name.toLowerCase())) : null;
-
-    if (usage) {
-        usage.textContent = families.length
-            ? `${formatBytes(totalBytes)}${data.max_gb ? ` / ${data.max_gb} GB cap` : ""}`
-            : "";
-    }
-
-    // rail card: compact count + size summary, hidden when empty
-    if (card && summary) {
-        card.hidden = families.length === 0;
-        summary.innerHTML = `
-            <div class="df-stat-number">${formatBytes(totalBytes)}</div>
-            <span class="df-stat-caption">${families.length} shard famil${families.length === 1 ? "y" : "ies"} cached</span>
-        `;
-    }
-
-    if (!families.length) {
-        list.innerHTML = placeholderRow("Nothing staged");
-        return;
-    }
-
-    list.innerHTML = families
-        .map((family) => {
-            const idAttr = escapeAttr(family.id);
-            const endpoints = (family.endpoints || []).map((url) => escapeHtml(url)).join("<br>") || "-";
-            const shards = family.shards || [];
-            const shardCount = shards.length;
-            const doneShards = shards.filter((shard) => shard.sha256).length;
-            // a deployed family whose model is no longer on the (active) endpoint
-            // reads as "removed" — it dropped off the server and wants a redeploy
-            let status = family.status;
-            const modelKey = (family.model_name || "").toLowerCase();
-            if (
-                status === "deployed" &&
-                modelSet &&
-                (family.endpoints || []).includes(activeEndpoint) &&
-                !modelSet.has(modelKey) &&
-                !modelSet.has(`${modelKey}:latest`)
-            ) {
-                status = "removed";
-            }
-            // "downloading" that isn't the live deploy = an interrupted pull; the
-            // done/total shard count makes the real state visible and shows it is
-            // resumable (re-deploy continues via download-resume + blob dedupe)
-            const statusLabel =
-                status === "downloading"
-                    ? `downloading ${doneShards}/${shardCount}`
-                    : escapeHtml(status || "-");
-            return `
-        <tr>
-            <td data-value="${idAttr.toLowerCase()}">${escapeHtml(family.repo)} <span class="df-badge">${escapeHtml(family.quant)}</span></td>
-            <td class="num" data-value="${family.disk_size || 0}">${formatBytes(family.disk_size || 0)}</td>
-            <td class="num" data-value="${shardCount}">${shardCount}</td>
-            <td><span class="df-badge${status === "deployed" ? " ok" : status === "downloading" ? " warn" : status === "removed" ? " warn" : ""}">${statusLabel}</span></td>
-            <td class="df-muted">${endpoints}</td>
-            <td>
-                <div class="df-row gap-sm lh-row-actions">
-                    <druid-icon-button circle small class="lh-redeploy" icon="rotate-cw"
-                            onclick="redeployStaged('${idAttr}')"
-                            label="Redeploy ${escapeHtml(family.model_name || "")} to the current endpoint"></druid-icon-button>
-                    <druid-icon-button circle small class="df-danger" icon="x"
-                            onclick="pruneStaged('${idAttr}')"
-                            label="Prune ${idAttr} from cache"></druid-icon-button>
-                </div>
-            </td>
-        </tr>
-    `;
-        })
-        .join("");
-}
-
-/**
- * Redeploy a staged family to the current endpoint (re-pushes the cached
- * shards; instant via blob dedupe unless the endpoint is missing them).
- * @param {string} familyId - Staged family id.
- */
-function redeployStaged(familyId) {
-    const family = stagedById[familyId];
-    if (!family) return;
-    startDeploy(family.repo, family.family, family.model_name);
-}
-
-/**
- * Prune one staged family from the local cache after confirmation.
- * @param {string} familyId - Staged family id.
- */
-async function pruneStaged(familyId) {
-    const ok = await druids.confirm(
-        "Remove these cached shards from disk? Models already deployed to an endpoint are not affected.",
-        { title: "Prune staged download", confirmLabel: "Prune", danger: true },
-    );
-    if (!ok) return;
-
-    const result = await fetchAPI(`/hf/staging/${encodeURIComponent(familyId)}`, { method: "DELETE" });
-    if (result.status === "success") {
-        showNotification("Pruned staged download", "success");
-    } else {
-        showNotification(`Error pruning: ${result.message}`, "danger");
-    }
-    loadStaged();
-}
-
-/**
  * Wire up the Deploy tab controls.
  */
 async function initDeployTab() {
@@ -563,9 +466,6 @@ async function initDeployTab() {
             if (open) fillQuantPopover(pop);
         });
     }
-
-    // note: loadStaged is driven by refreshAllData (after the models cache warms)
-    // so the "deployed" badges verify against a loaded model list, not a cold one
 
     // if deploys are still running (e.g. the page was reloaded mid-download),
     // re-attach the progress strip; results finished before the reload are

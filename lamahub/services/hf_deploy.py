@@ -1,24 +1,26 @@
-"""Shards-direct deploy of HF GGUF quant families into Ollama, plus the job queue.
+"""Deploy HF GGUF variants into MODELS_PATH, plus the job queue.
 
-Follows the proven shards-direct path: download each shard to the staging
-cache (resumable, sha256 hashed in the same pass), upload every shard as its
-own blob (HEAD dedupe first), then POST /api/create with all shards in the
-``files`` map — Ollama's own GGUF parser assembles the split. No merge binary,
-no 2x disk. Browsing (search, quant families) lives in hf_hub. See
-HF_DEPLOY_DESIGN.md.
+Each shard downloads straight into MODELS_PATH/.incoming/<name> (resumable via
+Range requests, sha256 hashed in the same pass so linking the model into ollama
+later needs no second read), then the folder is renamed into place. Companion
+files (mmproj, mtp, ...) join an existing model's folder. Browsing (search,
+variants) lives in hf_hub.
 """
 
 import asyncio
 import hashlib
-import json
 import os
 import time
+from contextlib import suppress
 from typing import Any
 
 import httpx
 
+from lamahub.config import MODELS_PATH
 from lamahub.extensions import logger
-from lamahub.services import hf_hub, staging_store
+from lamahub.services import hf_hub
+from lamahub.services.llamacpp import llamacpp_service
+from lamahub.services.ollama_engine import remember_digest
 
 # Long multi-GB pulls routinely hit a dropped connection ("peer closed
 # connection without sending complete message body"). Each shard download is
@@ -35,9 +37,6 @@ _DL_RETRIES = 6
 # hours). A bounded read timeout turns the stall into httpx.ReadTimeout, a
 # TransportError, which the resume path below handles.
 _HF_TIMEOUT = httpx.Timeout(60.0, connect=20.0)
-# Ollama answers a blob POST only after digesting the whole upload, and
-# /api/create can sit quietly while it parses a large GGUF: longer reads.
-_OLLAMA_TIMEOUT = httpx.Timeout(60.0, connect=20.0, read=900.0)
 # How often a running transfer writes a progress line to the log.
 _LOG_EVERY = 60.0
 
@@ -108,180 +107,119 @@ async def _download_shard(client: httpx.AsyncClient, repo: str, shard: dict, des
     yield ("sha256", digest.hexdigest())
 
 
-async def _upload_blob(client: httpx.AsyncClient, base_url: str, path: str, sha256: str):
-    """Upload a shard file as an Ollama blob, yielding (sent, total) progress.
+async def _fetch_shard(client: httpx.AsyncClient, repo: str, shard: dict, dest: str, index: int, total_shards: int):
+    """Download one shard with resume-on-drop retries, yielding progress dicts.
 
-    HEAD-checks first so shards already on the endpoint skip instantly.
+    The last event is {"sha256": digest}.
     """
-    blob = f"sha256:{sha256}"
-    head = await client.head(f"{base_url}/api/blobs/{blob}")
-    total = os.path.getsize(path)
-    if head.status_code == 200:
-        logger.info(f"Blob already on endpoint (dedupe): {os.path.basename(path)}")
-        yield (total, total)
-        return
-    logger.info(f"Uploading blob {os.path.basename(path)} ({total / 1e9:.2f} GB)")
+    name = os.path.basename(shard["name"])
+    logger.info(f"Downloading shard {index}/{total_shards}: {name} ({shard['size'] / 1e9:.2f} GB)")
+    # a partial (or unhashed complete) file is re-read to seed the digest
+    # before any byte moves; say so, or the strip sits on "starting"
+    have = os.path.getsize(dest) if os.path.exists(dest) else 0
+    if have:
+        yield _progress("download", f"verifying {name}", index, total_shards, have, shard["size"])
+    attempt = 0
+    while True:
+        start_bytes = os.path.getsize(dest) if os.path.exists(dest) else 0
+        try:
+            async for event in _download_shard(client, repo, shard, dest):
+                if event[0] == "sha256":
+                    yield {"sha256": event[1]}
+                else:
+                    yield _progress("download", f"downloading {name}", index, total_shards, *event)
+            return  # shard finished cleanly
+        except httpx.TransportError as e:
+            # network/stream drop mid-download — resume from the partial
+            # file (a Range request) rather than losing what we have
+            have = os.path.getsize(dest) if os.path.exists(dest) else 0
+            attempt = 1 if have > start_bytes else attempt + 1
+            if attempt > _DL_RETRIES:
+                raise RuntimeError(f"download failed after {_DL_RETRIES} retries ({name}): {e}") from e
+            wait = min(2**attempt, 30)
+            logger.warning(
+                f"Shard download interrupted at {have / 1e9:.2f}/{shard['size'] / 1e9:.2f} GB "
+                f"({type(e).__name__}: {str(e) or 'no data within the read timeout'}); retry {attempt}/{_DL_RETRIES} "
+                f"in {wait}s (resuming)"
+            )
+            yield _progress(
+                "download", f"reconnecting {name}", index, total_shards, have, shard["size"],
+                suffix=f" — retry {attempt}/{_DL_RETRIES}",
+            )  # fmt: skip
+            await asyncio.sleep(wait)
 
-    sent = 0
 
-    async def chunks():
-        nonlocal sent
-        with open(path, "rb") as fh:
-            while True:
-                block = fh.read(1 << 20)
-                if not block:
-                    return
-                sent += len(block)
-                yield block
+async def deploy_local(repo: str, match: dict, model_name: str):
+    """Deploy into the local engine: download straight into MODELS_PATH, done.
 
-    task = asyncio.create_task(
-        client.post(
-            f"{base_url}/api/blobs/{blob}",
-            content=chunks(),
-            headers={"Content-Length": str(total)},
-        )
-    )
-    while not task.done():
-        yield (sent, total)
-        await asyncio.sleep(0.5)
-    response = await task
-    if response.status_code not in (200, 201):
-        raise RuntimeError(f"blob upload failed ({response.status_code}): {response.text[:200]}")
-    yield (total, total)
-
-
-async def deploy_family(base_url: str, repo: str, family: str, model_name: str):
-    """Full shards-direct deploy of one quant family, yielding progress dicts.
-
-    Stages: download (resumable, hashes inline) -> upload (blob per shard,
-    HEAD dedupe) -> create (Ollama assembles the split; its stream is relayed).
-    Progress events: {"stage", "status", "file", "shard", "total_shards",
-    "completed", "total"} — mirrored after Ollama's own pull progress shape so
-    the frontend strip logic carries over.
+    A model variant lands in MODELS_PATH/.incoming/<name> — skipped by the model
+    scan, kept on failure so a retry resumes — and is renamed to MODELS_PATH/<name>
+    once complete. A companion (mmproj, mtp, ...) is attached to the existing model
+    <name>: its files move into that model's folder, where its start args can
+    reference them by file name. llama.cpp opens split ggufs natively, so there is
+    no upload or create step.
     """
-    quants = await hf_hub.repo_quants(repo)
-    match = next((q for q in quants if q["family"] == family), None)
-    if match is None:
-        yield {"error": f"quant family not found: {family}"}
-        return
-    shards = match["shards"]
-
-    fam_id = staging_store.family_id(repo, match["label"])
-    staging_store.auto_prune(protect=fam_id, incoming_bytes=match["total_size"])
-    meta = staging_store.get_meta(fam_id) or {
-        "repo": repo,
-        "quant": match["label"],
-        "family": family,
-        "model_name": model_name,
-        "shards": [{"name": s["name"], "size": s["size"], "sha256": None} for s in shards],
-        "status": "downloading",
-        "endpoints": [],
-        "created": time.time(),
-    }
-    meta["last_used"] = time.time()
-    meta["model_name"] = model_name
-    staging_store.save_meta(fam_id, meta)
-    known_sha = {s["name"]: s.get("sha256") for s in meta.get("shards", [])}
-
-    total_shards = len(shards)
+    companion = bool(match.get("tag"))
+    if companion:
+        try:
+            target = llamacpp_service.resolve(model_name).own_dir
+        except LookupError:
+            target = None
+        if not target:
+            yield {"error": f"attach companions to an existing local model with its own folder ({model_name})"}
+            return
+        incoming = os.path.join(MODELS_PATH, ".incoming", f"{os.path.basename(target)}+{match['family']}")
+    else:
+        target = os.path.join(MODELS_PATH, model_name)
+        if os.path.exists(target):
+            yield {"error": f"{model_name} already exists in the models folder"}
+            return
+        incoming = os.path.join(MODELS_PATH, ".incoming", model_name)
+    os.makedirs(incoming, exist_ok=True)
+    files = match["shards"]
     digests: dict[str, str] = {}
     try:
-        # 1) download all shards into the staging family dir
         async with httpx.AsyncClient(timeout=_HF_TIMEOUT, follow_redirects=True) as hf_client:
-            for index, shard in enumerate(shards, start=1):
-                name = os.path.basename(shard["name"])
-                dest = os.path.join(staging_store.family_dir(fam_id), name)
-                complete = os.path.exists(dest) and os.path.getsize(dest) == shard["size"]
-                if complete and known_sha.get(shard["name"]):
-                    digests[shard["name"]] = known_sha[shard["name"]]
-                    logger.info(f"Shard cached, skipping download: {name}")
+            for index, shard in enumerate(files, start=1):
+                dest = os.path.join(incoming, os.path.basename(shard["name"]))
+                if os.path.exists(dest) and os.path.getsize(dest) == shard["size"]:
                     continue
-                logger.info(f"Downloading shard {index}/{total_shards}: {name} ({shard['size'] / 1e9:.2f} GB)")
-                # a partial (or unhashed complete) file is re-read to seed the digest
-                # before any byte moves; say so, or the strip sits on "starting"
-                have = os.path.getsize(dest) if os.path.exists(dest) else 0
-                if have:
-                    yield _progress("download", f"verifying {name}", index, total_shards, have, shard["size"])
-                attempt = 0
-                while True:
-                    start_bytes = os.path.getsize(dest) if os.path.exists(dest) else 0
-                    try:
-                        async for event in _download_shard(hf_client, repo, shard, dest):
-                            if event[0] == "sha256":
-                                digests[shard["name"]] = event[1]
-                            else:
-                                yield _progress("download", f"downloading {name}", index, total_shards, *event)
-                        break  # shard finished cleanly
-                    except httpx.TransportError as e:
-                        # network/stream drop mid-download — resume from the partial
-                        # file (a Range request) rather than losing what we have
-                        have = os.path.getsize(dest) if os.path.exists(dest) else 0
-                        attempt = 1 if have > start_bytes else attempt + 1
-                        if attempt > _DL_RETRIES:
-                            raise RuntimeError(f"download failed after {_DL_RETRIES} retries ({name}): {e}") from e
-                        wait = min(2**attempt, 30)
-                        logger.warning(
-                            f"Shard download interrupted at {have / 1e9:.2f}/{shard['size'] / 1e9:.2f} GB "
-                            f"({type(e).__name__}: {str(e) or 'no data within the read timeout'}); retry {attempt}/{_DL_RETRIES} "
-                            f"in {wait}s (resuming)"
-                        )
-                        yield _progress(
-                            "download",
-                            f"reconnecting {name}",
-                            index,
-                            total_shards,
-                            have,
-                            shard["size"],
-                            suffix=f" — retry {attempt}/{_DL_RETRIES}",
-                        )
-                        await asyncio.sleep(wait)
-                for entry in meta["shards"]:
-                    if entry["name"] == shard["name"]:
-                        entry["sha256"] = digests[shard["name"]]
-                meta["status"] = "downloading"
-                staging_store.save_meta(fam_id, meta)
-
-        meta["status"] = "staged"
-        staging_store.save_meta(fam_id, meta)
-
-        # 2) upload every shard as its own blob on the target endpoint
-        async with httpx.AsyncClient(timeout=_OLLAMA_TIMEOUT) as ollama_client:
-            for index, shard in enumerate(shards, start=1):
-                name = os.path.basename(shard["name"])
-                path = os.path.join(staging_store.family_dir(fam_id), name)
-                async for sent, total in _upload_blob(ollama_client, base_url, path, digests[shard["name"]]):
-                    yield _progress("upload", f"uploading {name}", index, total_shards, sent, total)
-
-            # 3) create: all shards in the files map, Ollama assembles the split
-            files = {os.path.basename(s["name"]): f"sha256:{digests[s['name']]}" for s in shards}
-            logger.info(f"Creating {model_name} from {len(files)} shard blob(s) on {base_url}")
-            async with ollama_client.stream(
-                "POST", f"{base_url}/api/create", json={"model": model_name, "files": files}
-            ) as response:
-                response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if not line:
-                        continue
-                    try:
-                        message = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if message.get("error"):
-                        yield {"error": message["error"]}
-                        return
-                    yield {"stage": "create", "status": message.get("status", "")}
-
-        meta["status"] = "deployed"
-        if base_url not in meta["endpoints"]:
-            meta["endpoints"].append(base_url)
-        meta["last_used"] = time.time()
-        staging_store.save_meta(fam_id, meta)
-        logger.info(f"Deployed {repo} [{match['label']}] as {model_name} on {base_url}")
+                async for event in _fetch_shard(hf_client, repo, shard, dest, index, len(files)):
+                    if "sha256" in event:
+                        digests[os.path.basename(dest)] = event["sha256"]
+                    else:
+                        yield event
+        if companion:
+            for name in os.listdir(incoming):
+                os.replace(os.path.join(incoming, name), os.path.join(target, name))
+            os.rmdir(incoming)
+        else:
+            os.replace(incoming, target)
+        for name, digest in digests.items():
+            remember_digest(os.path.join(target, name), digest)
+        with suppress(OSError):
+            os.rmdir(os.path.dirname(incoming))  # only when no other deploy is in flight
+        logger.info(f"Deployed {repo} [{match['label']}] into {target}")
         yield {"stage": "done", "status": "success", "model": model_name}
     except Exception as e:
-        logger.error(f"Deploy failed for {repo} [{family}]: {e}")
-        staging_store.save_meta(fam_id, meta)
+        logger.error(f"Local deploy failed for {repo} [{match['label']}]: {e}")
         yield {"error": str(e)}
+
+
+async def deploy_family(repo: str, family: str, model_name: str):
+    """Deploy one variant of a repo into MODELS_PATH, yielding progress dicts.
+
+    Progress events: {"stage", "status", "file", "shard", "total_shards",
+    "completed", "total"} — the shape the frontend strip reads.
+    """
+    quants = await hf_hub.repo_quants(repo)
+    # base: the family key deploys used before 1.4
+    match = next((q for q in quants if family in (q["family"], q["base"])), None)
+    if match is None:
+        yield {"error": f"variant not found: {family}"}
+        return
+    async for event in deploy_local(repo, match, model_name):
+        yield event
 
 
 def _progress_line(record: dict[str, Any]) -> str:
@@ -355,19 +293,19 @@ class DeployQueue:
 
     @staticmethod
     def _key(job: dict[str, Any]) -> tuple[str, str, str]:
-        return (job["endpoint"], job["repo"], job["family"])
+        return (job["repo"], job["family"], job["model_name"])
 
-    def enqueue(self, base_url: str, repo: str, family: str, model_name: str) -> dict[str, Any]:
+    def enqueue(self, repo: str, family: str, model_name: str) -> dict[str, Any]:
         """Queue a deploy and start the worker if idle. Synchronous (no await), so
         concurrent requests can't race on the queue.
 
         Returns ``{"status": "started"|"queued", "id", "position"}`` or an error when
         the same family is already queued or deploying to the same endpoint.
         """
-        job = {"endpoint": base_url, "repo": repo, "family": family, "model_name": model_name}
+        job = {"repo": repo, "family": family, "model_name": model_name}
         pending = self.waiting + ([self.current] if self.active and self.current else [])
         if any(self._key(other) == self._key(job) for other in pending):
-            return {"status": "error", "message": f"{repo} is already queued for this endpoint"}
+            return {"status": "error", "message": f"{repo} [{family}] is already queued"}
         self._next_id += 1
         job["id"] = self._next_id
         if self.active:
@@ -428,12 +366,12 @@ class DeployQueue:
         """Run the in-flight deploy, mirroring its progress events onto ``current``."""
         record = self.current
         assert record is not None
-        base_url, repo, family = record["endpoint"], record["repo"], record["family"]
-        logger.info(f"Deploying HF {repo} [{family}] as {record['model_name']} on {base_url}")
+        repo, family = record["repo"], record["family"]
+        logger.info(f"Deploying HF {repo} [{family}] as {record['model_name']}")
         meter = self._meter = _RateMeter()
         last_log = 0.0
         try:
-            async for event in deploy_family(base_url, repo, family, record["model_name"]):
+            async for event in deploy_family(repo, family, record["model_name"]):
                 if event.get("error"):
                     record["error"] = event["error"]
                     return

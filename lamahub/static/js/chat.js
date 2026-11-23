@@ -222,17 +222,17 @@ function getPromptOptions(model) {
         options.num_predict = parseInt(numPredict.value);
     }
 
-    // num_ctx is intentionally NOT sent for pinned models. The server keeps a
-    // pinned model resident at its *baked* context via reconcile_fixed_ctx
-    // (a keep_alive:-1 warm-load, re-asserted every ~30s — see
-    // services/ollama.py). Ollama keys a runner by model+context: sending a
+    // num_ctx only matters on ollama (llama.cpp sets context at start, via
+    // pins/args), and is NOT sent for pinned models. The server keeps a pinned
+    // model resident at its *baked* context (the keeper loop in app.py
+    // re-asserts it every ~30s). Ollama keys a runner by model+context: sending a
     // different num_ctx here would spin up a SECOND runner at that size and
     // evict the warm one, forcing a full reload of the (possibly huge) model
     // and silently overriding the pin. So for a pinned model we let the baked
     // default apply and omit num_ctx entirely; syncCtxLockForModel() also locks
     // the field in the UI so the value shown matches what actually applies.
     const numCtx = document.getElementById("opt-num-ctx");
-    if (numCtx && numCtx.value && !(model && isFixedModel(model))) {
+    if (numCtx && numCtx.value && modelEngine(model) === "ollama" && !isFixedModel(model)) {
         options.num_ctx = parseInt(numCtx.value);
     }
 
@@ -240,7 +240,17 @@ function getPromptOptions(model) {
 }
 
 /**
- * Lock the num_ctx field to the pin when a fixed model is selected.
+ * The engine a model runs on, from the shared model list.
+ * @param {string} model - Model name.
+ * @returns {string|undefined} "llama.cpp", "ollama", or undefined when unknown.
+ */
+function modelEngine(model) {
+    return (lastModels || []).find((m) => m.name === model)?.engine;
+}
+
+/**
+ * Lock the num_ctx field to the pin when a fixed model is selected; hide it
+ * for llama.cpp models, whose context is a start setting (pin / args).
  * A pinned model is held resident at its baked context by the server; letting
  * the user set a conflicting num_ctx here would just reload the model at the
  * wrong size (see getPromptOptions). So we reflect the pinned value and disable
@@ -255,6 +265,7 @@ function syncCtxLockForModel() {
     const lock = label?.querySelector(".lh-ctx-lock");
     const tip = document.getElementById("opt-num-ctx-tip");
     const entry = getFixedEntry(select.value);
+    if (label) label.hidden = modelEngine(select.value) !== "ollama";
 
     if (entry && entry.num_ctx) {
         numCtx.value = entry.num_ctx;

@@ -5,7 +5,7 @@
     <link rel="stylesheet" id="hljs-light" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css" disabled />
 {% endblock styles %}
 {% block actions %}
-    <druid-select slot="actions" id="endpoint-select" label="Ollama endpoint" placeholder="Endpoint" hidden></druid-select>
+    <span slot="actions" id="system-status" class="df-row gap-sm lh-system-status"></span>
     <span slot="actions" id="endpoint-url" class="df-muted lh-endpoint-url"></span>
 {% endblock actions %}
 {% block content %}
@@ -17,6 +17,10 @@
                 <div class="df-card-body" id="running-models-list">
                     <span class="df-muted">Loading...</span>
                 </div>
+            </div>
+            <div class="df-card" id="system-card" hidden>
+                <div class="df-card-header quiet">System</div>
+                <div class="df-card-body df-stack" id="system-info"></div>
             </div>
             <div class="df-card">
                 <div class="df-card-header quiet">Total Models</div>
@@ -34,16 +38,13 @@
                 <div class="df-card-header quiet">Fixed Models</div>
                 <div class="df-card-body" id="fixed-models-list"></div>
             </div>
-            <div class="df-card" id="staged-card" hidden>
-                <div class="df-card-header quiet">Staged Downloads</div>
-                <div class="df-card-body" id="staged-summary"></div>
-            </div>
         </aside>
         <div class="lh-panels">
             <druid-tabs active="models">
                 <druid-tab panel="models">Models</druid-tab>
                 <druid-tab panel="deploy">Deploy</druid-tab>
                 <druid-tab panel="prompt">Prompt</druid-tab>
+                <druid-tab panel="engine">Engine</druid-tab>
                 <druid-tab panel="log">Log</druid-tab>
             </druid-tabs>
             <!-- Models tab -->
@@ -53,7 +54,7 @@
                         Models
                         <div class="df-row lh-header-tools">
                             <druid-search id="model-search-input" placeholder="Search"></druid-search>
-                            <input type="text" id="model-name-input" placeholder="Ollama pull" />
+                            <input type="text" id="model-name-input" placeholder="Ollama pull (e.g. qwen3:8b)" />
                             <druid-button variant="soft" id="pull-model-btn">Pull</druid-button>
                             <druid-icon-button id="reset-sort-btn" icon="arrow-up-wide-narrow" label="Reset sort order"></druid-icon-button>
                         </div>
@@ -71,6 +72,7 @@
                                 <thead>
                                     <tr>
                                         <th>Model</th>
+                                        <th>Engine</th>
                                         <th class="num" data-key="size">Size</th>
                                         <th>Params</th>
                                         <th>Capabilities</th>
@@ -80,7 +82,7 @@
                                 </thead>
                                 <tbody id="models-list">
                                     <tr>
-                                        <td colspan="6">
+                                        <td colspan="7">
                                             <div class="df-empty">Loading…</div>
                                         </td>
                                     </tr>
@@ -90,7 +92,7 @@
                     </div>
                 </div>
             </section>
-            <!-- Deploy tab: HF GGUF browse + staged download cache -->
+            <!-- Deploy tab: HF GGUF browse, deploys land in the models folder -->
             <section class="df-tab-panel scroll lh-deploy-panel" data-tab-panel="deploy">
                 <div class="df-card">
                     <div class="df-card-header section lh-wrap-header">
@@ -140,35 +142,6 @@
                         <div class="df-row lh-load-more">
                             <druid-button id="hf-load-more-btn" hidden>Load more</druid-button>
                         </div>
-                    </div>
-                </div>
-                <div class="df-card">
-                    <div class="df-card-header section">
-                        Staged Downloads
-                        <span id="staged-usage" class="df-muted"></span>
-                    </div>
-                    <div class="df-card-body flush">
-                        <druid-table sortable id="staged-table">
-                            <table class="df-table wide">
-                                <thead>
-                                    <tr>
-                                        <th>Repo / Quant</th>
-                                        <th class="num" data-key="size">Size</th>
-                                        <th class="num" data-key="shards">Shards</th>
-                                        <th>Status</th>
-                                        <th>Endpoints</th>
-                                        <th data-sort="none" class="lh-actions-col"></th>
-                                    </tr>
-                                </thead>
-                                <tbody id="staged-list">
-                                    <tr>
-                                        <td colspan="6">
-                                            <div class="df-empty">Nothing staged</div>
-                                        </td>
-                                    </tr>
-                                </tbody>
-                            </table>
-                        </druid-table>
                     </div>
                 </div>
             </section>
@@ -240,6 +213,110 @@
                     </div>
                 </div>
             </section>
+            <!-- Engine tab: prebuilt llama.cpp builds + the /v1 gateway clients use -->
+                <section class="df-tab-panel scroll lh-deploy-panel" data-tab-panel="engine">
+                    <div class="df-card">
+                        <div class="df-card-header section lh-wrap-header">
+                            Engines
+                            <div class="df-row lh-header-tools">
+                                <druid-select id="engine-kind-select" label="Engine" value="llama.cpp">
+                                    <option value="llama.cpp">llama.cpp</option>
+                                    <option value="ollama">ollama</option>
+                                </druid-select>
+                                <druid-select id="engine-build-select" label="Build" placeholder="Build"></druid-select>
+                                <druid-select id="engine-variant-select" label="Variant" placeholder="Variant"></druid-select>
+                                <druid-button variant="soft" id="engine-install-btn">Install</druid-button>
+                            </div>
+                        </div>
+                        <div id="engine-install-status" class="df-alert accent lh-progress" hidden>
+                            <div class="df-row lh-progress-row">
+                                <span id="engine-install-text"></span>
+                                <span id="engine-install-percent" class="df-muted"></span>
+                            </div>
+                            <druid-progress id="engine-install-progress" value="0" max="100"></druid-progress>
+                        </div>
+                        <div class="df-card-body flush">
+                            <druid-table sortable id="engines-table">
+                                <table class="df-table wide">
+                                    <thead>
+                                        <tr>
+                                            <th>Engine</th>
+                                            <th>Build</th>
+                                            <th>Variant</th>
+                                            <th>Version</th>
+                                            <th class="num" data-key="size">Size</th>
+                                            <th>Installed</th>
+                                            <th data-sort="none" class="lh-actions-col"></th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="engines-list">
+                                        <tr>
+                                            <td colspan="7">
+                                                <div class="df-empty">Loading…</div>
+                                            </td>
+                                        </tr>
+                                    </tbody>
+                                </table>
+                            </druid-table>
+                        </div>
+                    </div>
+                    <div class="df-card">
+                        <div class="df-card-header section lh-wrap-header">
+                            Settings
+                            <druid-button variant="soft" id="settings-save-btn">Save</druid-button>
+                        </div>
+                        <div class="df-card-body df-stack">
+                            <label class="df-field">
+                                <span class="df-label">Default args</span>
+                                <druid-textarea id="settings-default-args" rows="3" autosize label="Default args" placeholder="-fa on --cache-type-k q8_0"></druid-textarea>
+                                <span class="df-hint">llama-server args for every llama.cpp model, one flag per line; a model's own args come after and win.</span>
+                            </label>
+                            <div class="df-grid">
+                                <label class="df-field">
+                                    <span class="df-label">Idle timeout (min)</span>
+                                    <input type="number" id="settings-idle-timeout" min="0" step="1" />
+                                    <span class="df-hint">Stop an unpinned model after this long without requests (both engines). 0 = never.</span>
+                                </label>
+                                <label class="df-field">
+                                    <span class="df-label">Max running models</span>
+                                    <input type="number" id="settings-max-models" min="0" step="1" />
+                                    <span class="df-hint">Starting one more stops the least recently used unpinned one. 0 = unlimited.</span>
+                                </label>
+                            </div>
+                            <label class="df-row gap-sm">
+                                <input type="checkbox" class="df-switch" id="settings-load-on-request" />
+                                <span class="df-label">Load models on API request</span>
+                            </label>
+                            <span class="df-hint">Off: /v1 answers 503 for a model that is not loaded; only Load, Pin and the chat start models.</span>
+                        </div>
+                    </div>
+                    <div class="df-card">
+                        <div class="df-card-header section lh-wrap-header">
+                            API
+                            <span id="api-auth-badge" class="df-badge"></span>
+                            <span class="df-spacer"></span>
+                            <druid-button variant="soft" id="api-key-generate-btn">New key</druid-button>
+                            <druid-button id="api-key-revoke-btn">Revoke</druid-button>
+                        </div>
+                        <div class="df-card-body df-stack">
+                            <label class="df-field">
+                                <span class="df-label">API key</span>
+                                <input type="text" id="api-key" readonly placeholder="none — the API is open" />
+                                <span class="df-hint">Clients send it as Authorization: Bearer &lt;key&gt; (or x-api-key). Separate from the UI login.</span>
+                            </label>
+                            <label class="df-field">
+                                <span class="df-label">OpenAI base URL</span>
+                                <input type="text" id="api-openai-url" readonly />
+                                <span class="df-hint">Chat completions, completions, embeddings, responses — the model field picks the model, it starts on demand.</span>
+                            </label>
+                            <label class="df-field">
+                                <span class="df-label">Anthropic base URL</span>
+                                <input type="text" id="api-anthropic-url" readonly />
+                                <span class="df-hint">For clients that append /v1/messages themselves.</span>
+                            </label>
+                        </div>
+                    </div>
+                </section>
             <!-- Log tab -->
             <section class="df-tab-panel" data-tab-panel="log">
                 <druid-log-view src="{{ base_path }}/api/logs" poll="5" boxed heading="Application Log"></druid-log-view>
@@ -272,7 +349,7 @@
     <script src="{{ base_path }}/static/js/models.js?v={{ asset_v }}"></script>
     <script src="{{ base_path }}/static/js/deploy.js?v={{ asset_v }}"></script>
     <script src="{{ base_path }}/static/js/chat.js?v={{ asset_v }}"></script>
-    <script src="{{ base_path }}/static/js/endpoints.js?v={{ asset_v }}"></script>
+    <script src="{{ base_path }}/static/js/engine.js?v={{ asset_v }}"></script>
     <script src="{{ base_path }}/static/js/app.js?v={{ asset_v }}" defer></script>
     <script>
         // Initialize socket.io

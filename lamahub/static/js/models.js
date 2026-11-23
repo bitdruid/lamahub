@@ -164,7 +164,7 @@ async function loadFixedModels() {
  * @param {string[]} capabilities - Reported capabilities, used to preselect kind.
  * @returns {Promise<{num_ctx: number|null, kind: string|null}|null>} null if cancelled.
  */
-async function promptPinSettings(modelName, capabilities) {
+async function promptPinSettings(modelName, capabilities, engine) {
     // detected kind is only the auto option's hint; the server detects again on
     // every reconcile, so "auto" stays right if the model is replaced
     const detected = capabilities.includes("embedding") ? "embed" : "chat";
@@ -181,7 +181,10 @@ async function promptPinSettings(modelName, capabilities) {
                 min: 1,
                 step: 1,
                 placeholder: "e.g. 8192",
-                hint: "Baked as the model's default for every client. Empty = only protect from deletion.",
+                hint:
+                    engine === "ollama"
+                        ? "Baked as the model's default for every client and kept loaded. Empty = ollama's default."
+                        : "The model is (re)started with this context and kept running. Empty = auto-fit to memory.",
             },
             {
                 name: "kind",
@@ -206,7 +209,8 @@ async function promptPinSettings(modelName, capabilities) {
  */
 async function pinModel(modelName) {
     const capabilities = await fetchModelCapabilities(modelName);
-    const settings = await promptPinSettings(modelName, capabilities);
+    const engine = (lastModels || []).find((m) => m.name === modelName)?.engine;
+    const settings = await promptPinSettings(modelName, capabilities, engine);
     if (settings === null) return; // cancelled
 
     const result = await fetchAPI(`/models/fixed/${encodeURIComponent(modelName)}`, {
@@ -252,7 +256,13 @@ async function unpinModel(modelName) {
 function renderPlacement(model) {
     const size = model.size || 0;
     const vram = model.size_vram || 0;
-    if (!size) return '<span class="df-badge">Active</span>';
+    // the local engine reports its process state and no byte split
+    if (model.status === "failed") {
+        const retry = model.retry_at ? ` — next try ${new Date(model.retry_at * 1000).toLocaleTimeString()}` : "";
+        return `<span class="df-badge danger" title="${escapeAttr((model.error || "start failed") + retry)}">Failed</span>`;
+    }
+    if (model.status === "loading") return '<span class="df-badge warn">Loading</span>';
+    if (!size || model.size_vram === undefined) return '<span class="df-badge">Active</span>';
     if (vram >= size) {
         return `<span class="df-badge ok" title="All ${formatBytes(size)} in GPU memory">GPU</span>`;
     }
@@ -274,7 +284,7 @@ function renderPlacement(model) {
 function renderSplit(model) {
     const size = model.size || 0;
     const vram = model.size_vram || 0;
-    if (!size || vram >= size) return "";
+    if (!size || model.size_vram === undefined || vram >= size) return "";
 
     // nothing to spell out at 0% on GPU: the badge and the size say it already
     if (!vram) return "";
@@ -314,6 +324,7 @@ async function loadRunningModels() {
             const details = model.details || {};
             const params = details.parameter_size || "-";
             const quant = details.quantization_level || "-";
+            const failed = model.status === "failed";
             const ctxLabel = model.context_length
                 ? `<span class="df-badge" title="Loaded context length">${model.context_length} ctx</span>`
                 : "";
@@ -324,19 +335,20 @@ async function loadRunningModels() {
             <div class="lh-stack-info">
                 <div>
                     ${renderCopyableModelName(model.name)}
-                    <span class="df-muted">${params} | ${quant}</span>
+                    ${failed ? "" : `<span class="df-muted">${params} | ${quant}</span>`}
                 </div>
                 <div class="lh-badges">
+                    <span class="df-badge">${escapeHtml(model.engine || "")}</span>
                     ${renderPlacement(model)}
-                    <span class="df-badge">${model.size ? formatBytes(model.size) : ""}</span>
+                    ${model.size ? `<span class="df-badge">${formatBytes(model.size)}</span>` : ""}
                     ${ctxLabel}
                     ${renderSplit(model)}
                 </div>
             </div>
             <div class="df-row lh-running-meta">
-                <druid-icon-button circle small variant="soft" class="df-warn" icon="upload"
-                        onclick="unloadModel('${model.name}')"
-                        label="Unload model ${model.name}"></druid-icon-button>
+                <druid-icon-button circle small variant="soft" class="df-warn" icon="${failed ? "x" : "upload"}"
+                        onclick="unloadModel('${model.name}', ${failed})"
+                        label="${failed ? "Dismiss the failure of" : "Unload model"} ${model.name}"></druid-icon-button>
             </div>
         </div>
     `;
@@ -423,7 +435,7 @@ async function loadModelsList() {
     const container = document.getElementById("models-list");
     if (!container) return;
 
-    container.innerHTML = placeholderRow("Loading…");
+    container.innerHTML = placeholderRow("Loading…", "", 7);
 
     if (!fixedModelsLoaded) {
         await loadFixedModels();
@@ -432,14 +444,14 @@ async function loadModelsList() {
     const data = await fetchModels();
 
     if (data.error) {
-        container.innerHTML = placeholderRow(`Error: ${escapeHtml(data.error)}`, "df-danger");
+        container.innerHTML = placeholderRow(`Error: ${escapeHtml(data.error)}`, "df-danger", 7);
         return;
     }
 
     renderChatModelSelect(lastModels);
 
     if (!lastModels.length) {
-        container.innerHTML = placeholderRow("No models installed");
+        container.innerHTML = placeholderRow("No models yet — deploy one from HuggingFace or pull it via ollama", "", 7);
         return;
     }
 
@@ -475,6 +487,7 @@ async function loadModelsList() {
                   ? `onclick="unpinModel('${model.name}')"`
                   : `onclick="pinModel('${model.name}')"`;
 
+            const llama = model.engine === "llama.cpp";
             const deleteBtn = fixedModel
                 ? `<druid-icon-button circle small class="lh-locked" icon="x" label="${deleteTitle}"></druid-icon-button>`
                 : `<druid-icon-button circle small class="df-danger" icon="x" onclick="deleteModel('${model.name}')" label="${deleteTitle}"></druid-icon-button>`;
@@ -482,6 +495,13 @@ async function loadModelsList() {
             return `
         <tr>
             <td data-value="${model.name.toLowerCase()}">${renderCopyableModelName(model.name)}</td>
+            <td data-value="${model.engine}">
+                <druid-select compact value="${model.engine}" label="Engine of ${escapeAttr(model.name)}"
+                        onchange="setModelEngine('${model.name}', event.detail.value)">
+                    <option value="llama.cpp">llama.cpp</option>
+                    <option value="ollama">ollama</option>
+                </druid-select>
+            </td>
             <td class="num" data-value="${sizeBytes}">${sizeDisplay}</td>
             <td data-value="${params.toLowerCase()}">${params}</td>
             <td data-value="${capabilities.join(",")}">${renderCapabilities(capabilities)}</td>
@@ -493,11 +513,16 @@ async function loadModelsList() {
                             ${fixedModel ? "active" : ""}
                             ${pinOnclick}
                             label="${pinTitle} ${model.name}"></druid-icon-button>
-                    <druid-icon-button circle small icon="rotate-cw"
-                            class="update-btn"
-                            onclick="updateModel('${model.name}')"
-                            label="Update model ${model.name}"
-                            data-model="${model.name}"></druid-icon-button>
+                    <druid-icon-button circle small icon="play" class="load-btn"
+                            onclick="loadModel('${model.name}', this)"
+                            label="Load model ${model.name}"></druid-icon-button>
+                    ${
+                        llama
+                            ? `<druid-icon-button circle small icon="sliders-horizontal"
+                            onclick="editModelArgs('${model.name}')"
+                            label="Start args of ${model.name}"></druid-icon-button>`
+                            : ""
+                    }
                     ${deleteBtn}
                 </div>
             </td>
@@ -588,7 +613,7 @@ async function deleteModel(modelName) {
         showNotification(`Model "${modelName}" deleted successfully!`, "success");
         // refresh the staged badges too (after the models cache updates) so a
         // just-deleted deployed model flips to "removed" without a reload
-        loadModelsList().then(loadStaged);
+        loadModelsList();
     } else {
         showNotification(`Error deleting model: ${result.message}`, "danger");
     }
@@ -597,9 +622,10 @@ async function deleteModel(modelName) {
 /**
  * Unload a running model from memory.
  * @param {string} modelName - Name of the model to unload.
+ * @param {boolean} [dismiss] - Only clear a failed entry (no confirm).
  */
-async function unloadModel(modelName) {
-    const ok = await druids.confirm(`Unload "${modelName}" from memory?`, {
+async function unloadModel(modelName, dismiss = false) {
+    const ok = dismiss || await druids.confirm(`Unload "${modelName}" from memory?`, {
         title: "Unload model",
         confirmLabel: "Unload",
     });
@@ -620,79 +646,112 @@ async function unloadModel(modelName) {
 }
 
 /**
- * Update a model with streaming progress display.
- * @param {string} modelName - Name of the model to update.
+ * Start a model on the local engine (resolves once it serves).
+ * @param {string} modelName - Name of the model to load.
+ * @param {HTMLElement} [button] - The row's load button, spun while loading.
  */
-async function updateModel(modelName) {
-    const ok = await druids.confirm(`Update "${modelName}"?\n\nThis will download the latest version if available.`, {
-        title: "Update model",
-        confirmLabel: "Update",
-    });
-    if (!ok) {
+async function loadModel(modelName, button) {
+    button?.setAttribute("loading", "");
+    // the rail shows the process as loading while the request waits
+    setTimeout(loadRunningModels, 500);
+    const result = await fetchAPI(`/models/${encodeURIComponent(modelName)}/load`, { method: "POST" });
+    button?.removeAttribute("loading");
+    if (result.status === "success") {
+        showNotification(`Model "${modelName}" loaded`, "success");
+    } else {
+        showNotification(`Error loading model: ${result.message || result.error}`, "danger");
+    }
+    loadRunningModels();
+}
+
+/**
+ * Edit a local model's own llama-server start args (one flag per line).
+ * @param {string} modelName - Name of the local model.
+ */
+async function editModelArgs(modelName) {
+    const data = await fetchAPI(`/models/${encodeURIComponent(modelName)}/args`);
+    if (data.status === "error" || data.error) {
+        showNotification(data.message || data.error, "danger");
         return;
     }
-
-    // Find the update button for this model. `loading` spins it and drops
-    // further clicks, so no separate spinner/lock class is needed.
-    const updateBtn = document.querySelector(`.update-btn[data-model="${modelName}"]`);
-    updateBtn?.setAttribute("loading", "");
-
-    // Create a temporary status area
-    const safeModelName = modelName.replace(/[^a-zA-Z0-9]/g, "-");
-    const statusRow = document.createElement("tr");
-    statusRow.id = `update-status-${safeModelName}`;
-    statusRow.innerHTML = `
-        <td colspan="6">
-            <div class="df-alert accent lh-progress">
-                <div class="df-row lh-progress-row">
-                    <span id="update-status-text-${safeModelName}">Updating ${escapeHtml(modelName)}...</span>
-                    <span id="update-progress-percent-${safeModelName}" class="df-muted"></span>
-                </div>
-                <druid-progress id="update-progress-bar-${safeModelName}" value="0" max="100"></druid-progress>
-            </div>
-        </td>
-    `;
-
-    // Insert status row after the model row
-    const modelRow = updateBtn?.closest("tr");
-    if (modelRow && modelRow.nextSibling) {
-        modelRow.parentNode.insertBefore(statusRow, modelRow.nextSibling);
-    } else if (modelRow) {
-        modelRow.parentNode.appendChild(statusRow);
-    }
-
-    const statusText = document.getElementById(`update-status-text-${safeModelName}`);
-    const progressBar = document.getElementById(`update-progress-bar-${safeModelName}`);
-    const progressPercent = document.getElementById(`update-progress-percent-${safeModelName}`);
-
-    try {
-        const finished = await streamSSE("/models/update", { name: modelName }, (data) => {
-            if (data.error) {
-                showNotification(`Error updating ${modelName}: ${data.error}`, "danger");
-                return false;
-            }
-            if (data.status && statusText) statusText.textContent = `${modelName}: ${data.status}`;
-            if (data.total && data.completed !== undefined) {
-                renderProgress(progressBar, progressPercent, data.completed, data.total);
-            }
-        });
-        if (!finished) {
-            statusRow.remove();
-            updateBtn?.removeAttribute("loading");
-            return;
-        }
-
-        showNotification(`Model "${modelName}" updated successfully!`, "success");
-        statusRow.remove();
-
-        // Reload models list to update display
+    const files = data.files.length
+        ? data.files.map((f) => `${f.name} (${f.role.replace("draft draft-", "drafter: ")})`).join(", ")
+        : "no companion files";
+    const values = await druids.form(`Folder: ${data.folder} — ${files}.`, {
+        title: `Start args — ${modelName}`,
+        confirmLabel: "Save",
+        fields: [
+            {
+                name: "defaults",
+                label: "From settings",
+                type: "static",
+                mono: true,
+                value: data.defaults,
+                placeholder: "no default args",
+            },
+            {
+                name: "derived",
+                label: "From the model's files",
+                type: "static",
+                mono: true,
+                value: data.derived,
+                placeholder: "nothing derived",
+                hint: data.notes.length ? data.notes.join(" · ") : undefined,
+            },
+            {
+                name: "pairs",
+                label: "Model args (applied last, override the above)",
+                type: "pairs",
+                keyLabel: "Flag",
+                valueLabel: "Value",
+                addLabel: "Add flag",
+                value: data.pairs.length ? data.pairs : [["", ""]],
+                hint: "Empty value = a bare flag. File names resolve inside the model folder. --no-mmproj / --spec-type none switch the derived ones off.",
+            },
+            {
+                name: "paste",
+                label: "Or paste a command line",
+                type: "textarea",
+                rows: 2,
+                autosize: true,
+                placeholder: "-c 32768 -ngl 999 --cache-type-k q8_0",
+                hint: "Split into flags and added after the rows on save.",
+            },
+        ],
+    });
+    if (values === null) return;
+    const result = await fetchAPI(`/models/${encodeURIComponent(modelName)}/args`, {
+        method: "PUT",
+        body: JSON.stringify({ pairs: values.pairs, paste: values.paste }),
+    });
+    if (result.status === "success") {
+        showNotification(
+            result.restarting ? `Saved — restarting "${modelName}"` : `Saved — used on the next start of "${modelName}"`,
+            "success",
+        );
+        if (result.restarting) setTimeout(loadRunningModels, 500);
         loadModelsList();
-    } catch (error) {
-        showNotification(`Error updating model: ${error.message}`, "danger");
-        statusRow.remove();
+    } else {
+        showNotification(`Error saving args: ${result.message}`, "danger");
     }
+}
 
-    updateBtn?.removeAttribute("loading");
+/**
+ * Run a model on another engine; it stops on the old one.
+ * @param {string} modelName - Model name.
+ * @param {string} engine - "llama.cpp" or "ollama".
+ */
+async function setModelEngine(modelName, engine) {
+    const result = await fetchAPI(`/models/${encodeURIComponent(modelName)}/engine`, {
+        method: "PUT",
+        body: JSON.stringify({ engine }),
+    });
+    if (result.status === "success") {
+        showNotification(`"${modelName}" now runs on ${engine}`, "success");
+    } else {
+        showNotification(`Error switching engine: ${result.message}`, "danger");
+    }
+    refreshAllData();
 }
 
 /**

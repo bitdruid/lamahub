@@ -14,31 +14,41 @@ from fastapi.staticfiles import StaticFiles
 import socketio
 
 from lamahub.api import api
+from lamahub.gateway import gateway
 from lamahub.routes import pages
 from lamahub.shell import druids
 from lamahub.env import env
 from lamahub.extensions import sio, logger
 from lamahub.config import BASE_PATH, INSTANCE_PATH
-from lamahub.services.endpoints import registry
-from lamahub.services.ollama import ollama_service
+from lamahub.services.llamacpp import llamacpp_service
+from lamahub.services.models import hub
 
 instance_path = INSTANCE_PATH
 os.makedirs(instance_path, exist_ok=True)
 
 
+async def _keep_models(interval: float = 30.0) -> None:
+    """Keep pinned models resident on their engine and stop idle llama.cpp models."""
+    while True:
+        try:
+            await hub.keep_pins()
+            await llamacpp_service.reap_idle()
+        except Exception as e:
+            logger.error(f"Error keeping fixed models: {e}")
+        await asyncio.sleep(interval)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # Fixed models are managed only on the default endpoint.
-    fixed_models_task = asyncio.create_task(ollama_service.maintain_fixed_models(registry.default.url))
+    keeper = asyncio.create_task(_keep_models())
     try:
         yield
     finally:
-        if not fixed_models_task.done():
-            fixed_models_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await fixed_models_task
-        else:
-            fixed_models_task.result()
+        keeper.cancel()
+        with suppress(asyncio.CancelledError):
+            await keeper
+        # engine children die with the container anyway; stop them cleanly
+        await hub.shutdown()
 
 
 class BasePathMiddleware:
@@ -78,10 +88,13 @@ if druids.login_enabled:
 static_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 lamahub.mount("/static", StaticFiles(directory=static_path), name="static")
 
+# the login lets /v1 through (shell.py public_paths); the gateway checks its own key
+lamahub.mount("/v1", gateway)
 lamahub.include_router(api)
 lamahub.include_router(pages)
 
 logger.init_lamahub(instance_path)
+
 
 # Socket.IO wrapper is the ASGI entrypoint; keep it mounted at its app-relative
 # path, the outer middleware accepts BASE_PATH-prefixed requests too.

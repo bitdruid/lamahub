@@ -8,6 +8,9 @@ from lamahub.env import env
 # INSTANCE_DIR for system installs to keep instance data outside the package
 # directory (may not be writable); shared by the app and the fixed-model store.
 INSTANCE_PATH = env.instance_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "instance")
+# local llama.cpp: served gguf files and downloaded engine builds
+MODELS_PATH = env.models_dir or os.path.join(INSTANCE_PATH, "models")
+ENGINES_PATH = os.path.join(INSTANCE_PATH, "engines")
 
 
 def get_project_config() -> dict:

@@ -80,13 +80,12 @@ class EnvConfig:
     fixed_model_ctx: dict[str, int]  # name -> pinned num_ctx for warm-load
     instance_dir: str
     log_level: str
-    ollama_url: str
     login_enabled: bool
     login_user: str
     login_password: str
     login_timeout: int  # session lifetime in minutes
     hf_token: str  # optional HuggingFace token: raises API limits, unlocks gated repos
-    hf_staging_max_gb: int  # hard cap on the HF shard staging cache (0 = unlimited)
+    models_dir: str  # gguf root the local engine serves from ("" = <instance>/models)
 
 
 def load_env() -> EnvConfig:
@@ -100,13 +99,12 @@ def load_env() -> EnvConfig:
         # per-request debug lines (model info fetches, reconcile detail, etc.)
         # make the Log tab hard to read; set LOG_LEVEL=DEBUG to get them back.
         log_level=_get_str("LOG_LEVEL", "INFO").upper(),
-        ollama_url=_get_str("OLLAMA_URL", "http://localhost:11434"),
         login_enabled=_get_bool("LOGIN"),
         login_user=_get_str("LOGIN_USER"),
         login_password=_get_str("LOGIN_PW"),
         login_timeout=_get_int("LOGIN_TIMEOUT", 60),
         hf_token=_get_str("HF_TOKEN"),
-        hf_staging_max_gb=_get_int("HF_STAGING_MAX_GB", 100),
+        models_dir=_get_str("MODELS_DIR"),
     )
 
 

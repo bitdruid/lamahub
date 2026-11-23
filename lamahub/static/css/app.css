@@ -610,3 +610,28 @@ druid-icon-button.lh-pin-active svg {
         width: auto;
     }
 }
+
+/* druids.form renders a plain <textarea> without autosize (see GAPS.md): grow
+   with the pasted args instead of a fixed box; browsers without field-sizing
+   keep the old drag-to-resize */
+.df-dialog textarea {
+    field-sizing: content;
+    min-height: 6lh;
+    max-height: 60vh;
+}
+
+/* navbar resource percentages; the rail tile carries the details on phones */
+.lh-system-status .df-badge {
+    font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 900px) {
+    .lh-system-status {
+        display: none;
+    }
+}
+
+.lh-system-row {
+    justify-content: space-between;
+    font-size: 0.85em;
+}

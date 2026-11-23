@@ -29,6 +29,8 @@ druids = Druids(
     base_path=BASE_PATH,
     login=login,
     templates_dir=_templates_dir,
+    # the /v1 gateway checks its own bearer key (settings), API clients cannot log in
+    public_paths=("/v1",),
 )
 
 

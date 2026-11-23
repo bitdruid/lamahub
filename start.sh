@@ -5,8 +5,7 @@
 cd "$(dirname "$0")"
 
 # Default values
-OLLAMA_HOST="localhost"
-OLLAMA_PORT=""
+MODELS_DIR_ARG="${MODELS_DIR:-}"
 BASE_PATH_ARG="${BASE_PATH:-}"
 LOGIN_USER_ARG="${LOGIN_USER:-}"
 LOGIN_PW_ARG="${LOGIN_PW:-}"
@@ -16,8 +15,7 @@ usage() {
     echo "Usage: $0 [options]"
     echo ""
     echo "Options:"
-    echo "  -h, --host HOST         Ollama server host (default: localhost)"
-    echo "  -p, --port PORT         Ollama server port (optional)"
+    echo "  -m, --models-dir DIR    GGUF models folder (default: <instance>/models)"
     echo "  -b, --base-path PATH    Public base path for hosting under a subdirectory"
     echo "  -u, --login-user USER   Enable login with this username"
     echo "  -w, --login-pw PW       Password for the login user"
@@ -25,21 +23,11 @@ usage() {
     echo "      --help              Show this help message"
 }
 
-# Show help if no arguments provided
-if [[ $# -eq 0 ]]; then
-    usage
-    exit 0
-fi
-
 # Parse arguments
 while [[ $# -gt 0 ]]; do
     case $1 in
-        -h|--host)
-            OLLAMA_HOST="$2"
-            shift 2
-            ;;
-        -p|--port)
-            OLLAMA_PORT="$2"
+        -m|--models-dir)
+            MODELS_DIR_ARG="$2"
             shift 2
             ;;
         -b|--base-path)
@@ -70,14 +58,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-OLLAMA_HOST="${OLLAMA_HOST#https://}"
-OLLAMA_HOST="${OLLAMA_HOST#http://}"
-
-# Set Ollama URL from arguments or environment
-if [ -n "$OLLAMA_PORT" ]; then
-    export OLLAMA_URL="${OLLAMA_URL:-http://$OLLAMA_HOST:$OLLAMA_PORT}"
-else
-    export OLLAMA_URL="${OLLAMA_URL:-http://$OLLAMA_HOST}"
+if [ -n "$MODELS_DIR_ARG" ]; then
+    export MODELS_DIR="$MODELS_DIR_ARG"
 fi
 
 if [ -n "$BASE_PATH_ARG" ]; then
@@ -102,7 +84,7 @@ elif [ -n "$LOGIN_USER_ARG" ] || [ -n "$LOGIN_PW_ARG" ]; then
 fi
 
 echo "Starting Lamahub"
-echo "Ollama URL: $OLLAMA_URL"
+echo "Models: ${MODELS_DIR:-<instance>/models}"
 if [ -n "$BASE_PATH" ]; then
     echo "Base path: $BASE_PATH"
 fi
